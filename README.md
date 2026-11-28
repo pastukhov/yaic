@@ -263,3 +263,37 @@ the same environment. See [cache location and dependency updates](tools/README.m
 машинный код (`neighbor`). Автоматизации, сравнивающие роль с кодами из списка,
 должны использовать `role_code`. Telegram-шлюзу переводить роли не требуется.
 Эта настройка не переводит технические идентификаторы источников или метки API.
+
+# Human-confirmed face gallery evaluation
+
+`python -m yaic.face_learning` evaluates a proposed gallery offline from
+human-confirmed Telegram labels and privately retained frames. It never uses
+the model's predicted name as ground truth or retrains the face network.
+Known and unknown samples are split by local capture day into candidate,
+calibration, and validation groups. The high and low similarity thresholds
+stay fixed; gray-zone decisions require VLM verification and therefore block
+automatic promotion in this offline evaluation.
+
+Names explicitly added by a reviewer through Telegram are stored in the
+feedback identity registry. They are eligible for a new candidate gallery
+folder only after that identity has at least three confirmed examples from
+two capture days in **each** held-out calibration and validation group.
+Insufficient new identities remain pending; their names alone never enroll
+a face in the active gallery.
+
+The evaluator requires at least 10 known and 10 unknown examples across at
+least two days in **each** held-out calibration and validation group. It
+produces a versioned candidate only when known-person false rejects improve
+without more wrong-person or unknown-person false accepts on those groups.
+With insufficient data, it writes a private `no_op` report. A separate host
+runner may then switch the gallery mount and restart YAIC; it must verify the
+new index and MQTT connection, and restore the previous mount and index if
+health checks fail. This switch briefly interrupts processing. Images,
+human labels, report details, and deployment configuration belong in private
+runtime storage, outside Git.
+
+If someone later corrects a label already used in the active gallery, the
+weekly evaluator reports `active_label_conflict` and exits for operator review.
+It does not silently remove the active reference or promote another gallery.
+The operator should inspect the correction and restore a known-good gallery
+version through the normal service rollback procedure.
