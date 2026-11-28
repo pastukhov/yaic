@@ -121,3 +121,54 @@ def test_role_result_fields():
     assert r.role == "postman"
     assert r.role_confidence == 0.75
     assert r.role_reason == "postal uniform"
+
+
+def test_russian_role_name_is_localized_in_yaic_and_code_is_stable():
+    clf, vlm = _make_classifier(language='ru')
+    vlm.classify_role.return_value = {'role':'neighbor', 'role_name':'neighbor', 'confidence':.8, 'reason':'Обычная одежда'}
+    result = clf.classify(b'image')
+    assert result.role == 'neighbor'
+    assert result.role_name == 'сосед'
+    assert 'role_name' in clf._build_prompt()
+
+
+def test_russian_failure_fallback_name_is_russian():
+    clf, vlm = _make_classifier(language='ru')
+    vlm.classify_role.side_effect = RuntimeError('failure')
+    assert clf.classify(b'image').role_name == 'незнакомец'
+
+
+def test_cleaner_role_is_preserved_and_localized():
+    clf, vlm = _make_classifier(language="ru")
+    vlm.classify_role.return_value = {
+        "role": "cleaner", "role_name": "cleaner", "confidence": 0.9,
+        "reason": "В руках швабра и ведро",
+    }
+
+    result = clf.classify(b"image")
+
+    assert result.role == "cleaner"
+    assert result.role_name == "сотрудник уборки"
+    assert result.role_reason == "В руках швабра и ведро"
+
+
+@pytest.mark.parametrize("role, name, reason", [
+    ("mover", "грузчик", "Переносит диван с напарником"),
+    ("builder", "строитель", "Несёт мешки строительной смеси и шпатель"),
+    ("security", "охранник", "Форма с надписью «Охрана»"),
+    ("gardener", "садовник", "Садовые ножницы и оборудование для ухода за растениями"),
+    ("pest_control", "специалист по дезинсекции", "Защитный костюм и распылитель для обработки"),
+    ("rescuer", "спасатель", "Форма спасательной службы и спасательное снаряжение"),
+])
+def test_visitor_roles_are_preserved_and_localized(role, name, reason):
+    clf, vlm = _make_classifier(language="ru")
+    vlm.classify_role.return_value = {
+        "role": role, "role_name": role, "confidence": 0.85, "reason": reason,
+    }
+
+    result = clf.classify(b"image")
+
+    assert result.role == role
+    assert result.role_name == name
+    assert result.role_confidence == 0.85
+    assert result.role_reason == reason

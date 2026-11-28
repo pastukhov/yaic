@@ -1,5 +1,9 @@
 import json
+from types import SimpleNamespace
 from dataclasses import dataclass
+
+import pytest
+import threading
 
 from yaic.config import Config
 from yaic.mqtt_client import MqttClient
@@ -33,6 +37,7 @@ class FakeMqttClient:
         self.published.append(
             {"topic": topic, "payload": payload, "qos": qos, "retain": retain}
         )
+        return SimpleNamespace(rc=0)
 
     def subscribe(self, topic, qos=0):
         self.subscriptions.append((topic, qos))
@@ -77,42 +82,42 @@ def build_config() -> Config:
     )
 
 
-def test_subscribes_to_input_mask(monkeypatch):
+def test_subscribes_to_input_mask(monkeypatch, make_client):
     fake_client = FakeMqttClient()
     monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake_client)
 
-    mqtt_client = MqttClient(build_config(), DummyProcessor(), sw_version="1.0.0")
+    mqtt_client = make_client(build_config(), DummyProcessor())
     mqtt_client._on_connect(fake_client, None, {}, 0)
 
     assert ("yaic/input/+/image", 1) in fake_client.subscriptions
     assert ("yaic/status/+", 1) in fake_client.subscriptions
 
 
-def test_handles_multiple_sources(monkeypatch):
+def test_handles_multiple_sources(monkeypatch, make_client):
     fake_client = FakeMqttClient()
     monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake_client)
 
     processor = DummyProcessor()
-    mqtt_client = MqttClient(build_config(), processor, sw_version="1.0.0")
+    mqtt_client = make_client(build_config(), processor)
     mqtt_client._on_connect(fake_client, None, {}, 0)
 
     mqtt_client._on_message(
         fake_client, None, FakeMessage(topic="yaic/input/cam1/image", payload=b"img1")
     )
+    mqtt_client._jobs.join()
     mqtt_client._on_message(
         fake_client,
         None,
         FakeMessage(topic="yaic/input/front_door/image", payload=b"img2"),
     )
+    mqtt_client._jobs.join()
 
     topics = {item["topic"] for item in fake_client.published}
     assert "yaic/output" in topics
-    assert "yaic/image/cam1/last" in topics
-    assert "yaic/image/front_door/last" in topics
-    assert "yaic/event/cam1" in topics
-    assert "yaic/event/front_door" in topics
-    assert "yaic/status/cam1" in topics
-    assert "yaic/status/front_door" in topics
+    assert topics == {
+        "yaic/output", "yaic/status/cam1", "yaic/status/front_door",
+        "yaic/status/cam1/operation", "yaic/status/front_door/operation",
+    }
 
     payloads = [
         json.loads(item["payload"])
@@ -121,19 +126,499 @@ def test_handles_multiple_sources(monkeypatch):
     ]
     assert {payload["source"] for payload in payloads} == {"cam1", "front_door"}
 
-    event_payloads = [
-        json.loads(item["payload"])
-        for item in fake_client.published
-        if item["topic"].startswith("yaic/event/")
-    ]
-    assert {payload["source"] for payload in event_payloads} == {"cam1", "front_door"}
-
-    discovery_topics = {
-        item["topic"]
-        for item in fake_client.published
-        if item["topic"].startswith("homeassistant/")
+def test_custom_input_template_publishes_only_configured_topics(monkeypatch, make_client):
+    from dataclasses import replace
+    fake=FakeMqttClient()
+    monkeypatch.setattr('paho.mqtt.client.Client',lambda:fake)
+    processor=DummyProcessor()
+    config=replace(build_config(),mqtt_topic_in='isolated/probe/+/photo',
+                   mqtt_topic_out='isolated/result',mqtt_topic_status='isolated/status')
+    client=make_client(config,processor)
+    client._on_message(fake,None,FakeMessage('yaic/input/door/image',b'wrong'))
+    client._jobs.join()
+    assert processor.calls==[]
+    client._on_message(fake,None,FakeMessage('isolated/probe/door/photo',b'image'))
+    client._jobs.join()
+    assert processor.calls==[(b'image','door')]
+    assert any(row['topic']=='isolated/result' for row in fake.published)
+    assert {row['topic'] for row in fake.published} == {
+        'isolated/result', 'isolated/status/door', 'isolated/status/door/operation',
     }
-    assert "homeassistant/sensor/yaic_cam1_classification/config" in discovery_topics
-    assert (
-        "homeassistant/sensor/yaic_front_door_classification/config" in discovery_topics
-    )
+
+
+def test_default_mqtt_publishes_only_configured_topics(monkeypatch, make_client):
+    fake = FakeMqttClient()
+    monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+    client = make_client(build_config(), DummyProcessor())
+    client._on_message(fake, None, FakeMessage('yaic/input/door/image', b'image'))
+    client._jobs.join()
+    client._on_connect(fake, None, {}, 0)
+    client.stop()
+    assert {row['topic'] for row in fake.published} == {
+        'yaic/output', 'yaic/status/door', 'yaic/status/door/operation',
+    }
+    assert [row['payload'] for row in fake.published
+            if row['topic'] == 'yaic/status/door'] == ['online', 'online', 'offline']
+
+
+def test_result_contains_original_image(monkeypatch, caplog, make_client):
+    import base64
+    import logging
+    from types import SimpleNamespace
+
+    fake = FakeMqttClient()
+    monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+    payload = {'source': 'door', 'label': 'unknown', 'confidence': 0.5,
+               'person': {'count': 0}, 'device': 'camera', 'event_id': 'event-1'}
+    original = dict(payload)
+    result = ProcessingResult(payload, b'original-photo-secret', ())
+    processor = SimpleNamespace(process_message=lambda *args: result)
+    client = make_client(build_config(), processor)
+    caplog.set_level(logging.DEBUG)
+    client._attach_log_handler()
+    try:
+        client._on_message(fake, None, FakeMessage('yaic/input/door/image', b'input'))
+        client._jobs.join()
+    finally:
+        client._detach_log_handler()
+    outputs = [row for row in fake.published if row['topic'] == 'yaic/output']
+    assert len(outputs) == 1
+    output = json.loads(outputs[0]['payload'])
+    assert base64.b64decode(output.pop('image_b64'), validate=True) == result.image_bytes
+    assert output == original == payload
+    assert outputs[0]['qos'] == 1 and outputs[0]['retain'] is False
+    encoded = base64.b64encode(result.image_bytes).decode()
+    assert encoded not in caplog.text
+    assert 'original-photo-secret' not in caplog.text
+    logs = [row['payload'] for row in fake.published if row['topic'] == 'yaic/log']
+    assert logs and all(encoded not in row and 'original-photo-secret' not in row for row in logs)
+
+
+def test_real_processor_inputs_keep_images_and_metadata(monkeypatch, make_client):
+    import base64
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import httpx
+    from yaic.processor import Processor
+    from yaic.vlm_client import ClassificationResult, PersonSummary
+
+    fake = FakeMqttClient()
+    monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+    images = [b'\xffbinary-camera', b'base64-camera', b'url-camera']
+    vlm = Mock()
+    vlm.classify_image.side_effect = [
+        ClassificationResult(label, 0.7, PersonSummary(count, None, (), None, None, None))
+        for label, count in [('person', 1), ('unknown', 0), ('person', 1)]
+    ]
+    get = Mock(return_value=httpx.Response(200, content=images[2],
+                                         request=httpx.Request('GET', 'https://example.test/frame')))
+    # Context manager special methods are looked up on the class.
+    class HttpClient:
+        def __enter__(self):
+            return SimpleNamespace(get=get)
+        def __exit__(self, *args):
+            pass
+    monkeypatch.setattr('yaic.processor.httpx.Client', HttpClient)
+    client = make_client(build_config(), Processor(vlm))
+    inputs = [images[0], json.dumps({'image_b64': base64.b64encode(images[1]).decode(),
+                                   'device': 'second', 'event_id': 'event-2'}).encode(),
+              json.dumps({'image_url': 'https://example.test/frame', 'device': 'third'}).encode()]
+    for source, incoming in zip(['first', 'second', 'third'], inputs):
+        client._on_message(fake, None, FakeMessage(f'yaic/input/{source}/image', incoming))
+        client._jobs.join()
+    outputs = [json.loads(row['payload']) for row in fake.published if row['topic'] == 'yaic/output']
+    assert len(outputs) == 3
+    for output, image, call in zip(outputs, images, vlm.classify_image.call_args_list):
+        assert base64.b64decode(output['image_b64'], validate=True) == image == call.args[0]
+    assert [row['source'] for row in outputs] == ['first', 'second', 'third']
+    assert outputs[1]['device'] == 'second' and outputs[1]['event_id'] == 'event-2'
+    assert outputs[1]['person']['count'] == 0
+    assert 'event_id' not in outputs[0] and 'event_id' not in outputs[2]
+    assert outputs[2]['device'] == 'third'
+    get.assert_called_once()
+
+
+def operation_states(fake):
+    return [json.loads(row['payload'])['status'] for row in fake.published
+            if row['topic'].endswith('/operation')]
+
+
+def test_output_limit_uses_final_serialized_bytes(monkeypatch, make_client):
+    import base64
+    from dataclasses import replace
+    from types import SimpleNamespace
+    payload = {'source': 'door', 'label': 'unknown', 'confidence': 0.5,
+               'person': {'count': 0}, 'device': 'камера'}
+    result = ProcessingResult(payload, b'photo', ())
+    serialized = json.dumps({**payload, 'image_b64': base64.b64encode(b'photo').decode()},
+                            separators=(',', ':'))
+    size = len(serialized.encode('utf-8'))
+    for limit, allowed in [(size, True), (size - 1, False)]:
+        fake = FakeMqttClient()
+        monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+        client = make_client(replace(build_config(), mqtt_max_output_bytes=limit),
+                            SimpleNamespace(process_message=lambda *args: result))
+        client._on_message(fake, None, FakeMessage('yaic/input/door/image', b'input'))
+        client._jobs.join()
+        outputs = [row for row in fake.published if row['topic'] == 'yaic/output']
+        assert bool(outputs) == allowed
+        assert operation_states(fake) == ['processing', 'idle' if allowed else 'error']
+        if allowed:
+            assert len(outputs[0]['payload'].encode('utf-8')) == limit
+
+
+def test_publish_failure_reports_error_without_fallback(monkeypatch, caplog, make_client):
+    from types import SimpleNamespace
+    for failure in [4, RuntimeError('private-photo-data')]:
+        fake = FakeMqttClient()
+        original_publish = fake.publish
+        attempts = []
+        def publish(topic, **kwargs):
+            if topic == 'yaic/output':
+                attempts.append(kwargs)
+                if isinstance(failure, Exception):
+                    raise failure
+                return SimpleNamespace(rc=failure)
+            return original_publish(topic, **kwargs)
+        fake.publish = publish
+        monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+        client = make_client(build_config(), DummyProcessor())
+        client._on_message(fake, None, FakeMessage('yaic/input/door/image', b'input'))
+        client._jobs.join()
+        assert len(attempts) == 1
+        assert 'image_b64' in json.loads(attempts[0]['payload'])
+        assert operation_states(fake) == ['processing', 'error']
+    assert 'private-photo-data' not in caplog.text
+
+
+@pytest.fixture
+def make_client():
+    clients = []
+
+    def create(config, processor):
+        client = MqttClient(config, processor)
+        client.start()
+        client._detach_log_handler()
+        clients.append(client)
+        return client
+
+    yield create
+    for client in clients:
+        client.stop()
+
+
+def test_analysis_does_not_block_network_callback(monkeypatch, make_client):
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+
+    class SlowProcessor(DummyProcessor):
+        def process_message(self, payload, source_id):
+            entered.set()
+            assert release.wait(3)
+            return super().process_message(payload, source_id)
+
+    client = make_client(build_config(), SlowProcessor())
+    def receive():
+        client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"photo"))
+        returned.set()
+    callback = threading.Thread(target=receive)
+    callback.start()
+    try:
+        assert entered.wait(1)
+        assert returned.wait(0.3), "VLM processing blocks the MQTT network callback"
+        client._on_message(fake, None, FakeMessage("yaic/status/second", b"online"))
+        assert "second" in client._known_sources
+    finally:
+        release.set()
+        callback.join(3)
+        client._jobs.join()
+    assert any(row["topic"] == "yaic/output" for row in fake.published)
+
+
+def test_worker_bounds_backlog_and_preserves_order(monkeypatch, make_client, caplog):
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowProcessor(DummyProcessor):
+        def process_message(self, payload, source_id):
+            if payload == b"first":
+                entered.set()
+                assert release.wait(3)
+            return super().process_message(payload, source_id)
+
+    processor = SlowProcessor()
+    client = make_client(build_config(), processor)
+    try:
+        client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"first"))
+        assert entered.wait(1)
+        for i in range(8):
+            client._on_message(fake, None, FakeMessage("yaic/input/door/image", str(i).encode()))
+        client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"overflow"))
+        assert client._jobs.qsize() == 8
+        assert "queue full" in caplog.text.lower()
+    finally:
+        release.set()
+        client._jobs.join()
+    assert [payload for payload, _ in processor.calls] == [b"first"] + [str(i).encode() for i in range(8)]
+
+
+def test_worker_recovers_after_processing_error(monkeypatch, make_client, caplog):
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+
+    class FailingProcessor(DummyProcessor):
+        def process_message(self, payload, source_id):
+            if payload == b"fail":
+                raise RuntimeError("private-provider-url-and-key")
+            return super().process_message(payload, source_id)
+
+    client = make_client(build_config(), FailingProcessor())
+    for payload in (b"fail", b"ok"):
+        client._on_message(fake, None, FakeMessage("yaic/input/door/image", payload))
+    client._jobs.join()
+    assert operation_states(fake) == ["processing", "error", "processing", "idle"]
+    assert "private-provider-url-and-key" not in caplog.text
+
+
+def test_shutdown_cancels_pending_and_prevents_late_output(monkeypatch, make_client):
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowProcessor(DummyProcessor):
+        def process_message(self, payload, source_id):
+            entered.set()
+            assert release.wait(3)
+            return super().process_message(payload, source_id)
+
+    processor = SlowProcessor()
+    client = make_client(build_config(), processor)
+    monkeypatch.setattr(client, "_SHUTDOWN_TIMEOUT", 0.01)
+    try:
+        client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"active"))
+        assert entered.wait(1)
+        client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"pending"))
+        client.stop()
+        with pytest.raises(RuntimeError):
+            client.start()
+        client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"after-stop"))
+    finally:
+        release.set()
+        client._worker.join(3)
+    client._jobs.join()
+    assert processor.calls == [(b"active", "door")]
+    assert not any(row["topic"] == "yaic/output" for row in fake.published)
+
+
+def test_stop_allows_network_callback_to_finish(monkeypatch, make_client):
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    client = make_client(build_config(), DummyProcessor())
+    returned = threading.Event()
+    callbacks = []
+    def loop_stop():
+        def callback():
+            client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"late"))
+            returned.set()
+        thread = threading.Thread(target=callback, daemon=True)
+        callbacks.append(thread)
+        thread.start()
+        assert returned.wait(0.3), "Shutdown holds a lock needed by the network thread"
+    fake.loop_stop = loop_stop
+    try:
+        client.stop()
+    finally:
+        for thread in callbacks:
+            thread.join(1)
+
+
+def test_shutdown_blocks_publication_after_serialization_race(monkeypatch, make_client):
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    entered, release = threading.Event(), threading.Event()
+
+    class GatedPayload(dict):
+        def get(self, key, default=None):
+            if key == "label":
+                entered.set()
+                assert release.wait(3)
+            return super().get(key, default)
+
+    result = ProcessingResult(GatedPayload(label="person", person={"count": 1}), b"photo", ())
+    processor = SimpleNamespace(process_message=lambda *args: result)
+    client = make_client(build_config(), processor)
+    monkeypatch.setattr(client, "_SHUTDOWN_TIMEOUT", 0.01)
+    try:
+        client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"photo"))
+        assert entered.wait(1)
+        client.stop()
+        before = len(fake.published)
+    finally:
+        release.set()
+        client._worker.join(3)
+    assert len(fake.published) == before
+
+
+def test_restart_waits_for_network_teardown(monkeypatch, make_client):
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    client = make_client(build_config(), DummyProcessor())
+    entered, release, restarted = threading.Event(), threading.Event(), threading.Event()
+    def disconnect():
+        entered.set()
+        assert release.wait(3)
+    fake.disconnect = disconnect
+    stopping = threading.Thread(target=client.stop, daemon=True)
+    def restart():
+        client.start()
+        restarted.set()
+    starting = threading.Thread(target=restart, daemon=True)
+    stopping.start()
+    try:
+        assert entered.wait(1)
+        starting.start()
+        assert not restarted.wait(0.2), "Restart overlaps previous network teardown"
+    finally:
+        release.set()
+        stopping.join(3)
+        if starting.ident:
+            starting.join(3)
+    assert restarted.is_set()
+
+
+def test_stop_waits_for_network_startup(monkeypatch):
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    client = MqttClient(build_config(), DummyProcessor())
+    entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
+    def connect_async(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+    fake.connect_async = connect_async
+    starting = threading.Thread(target=client.start, daemon=True)
+    def stop():
+        client.stop()
+        stopped.set()
+    stopping = threading.Thread(target=stop, daemon=True)
+    starting.start()
+    try:
+        assert entered.wait(1)
+        stopping.start()
+        assert not stopped.wait(0.3), "Stop returns before network startup completes"
+    finally:
+        release.set()
+        starting.join(3)
+        if stopping.ident:
+            stopping.join(3)
+        client.stop()
+    assert stopped.is_set()
+
+
+def test_final_recognition_failure_publishes_safe_text_event(monkeypatch, make_client):
+    from dataclasses import replace
+    from yaic.vlm_client import VlmHttpError
+    fake = FakeMqttClient()
+    monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+    def fail(*args):
+        raise VlmHttpError(503, 3, 'classify')
+    client = make_client(replace(build_config(), notify_errors=True), SimpleNamespace(process_message=fail))
+    raw = json.dumps({'image_b64': 'private-image', 'event_id': 'camera-event-1'}).encode()
+    client._on_message(fake, None, FakeMessage('yaic/input/door/image', raw))
+    client._jobs.join()
+    outputs = [row for row in fake.published if row['topic'] == 'yaic/output']
+    assert len(outputs) == 1
+    data = json.loads(outputs[0]['payload'])
+    assert data['event_type'] == 'recognition_failed'
+    assert data['source'] == 'door' and data['event_id'] == 'camera-event-1'
+    assert data['error'] == {'code': 'http_error', 'http_status': 503, 'attempts': 3, 'operation': 'classify'}
+    assert 'image_b64' not in data and 'private-image' not in outputs[0]['payload']
+    assert outputs[0]['qos'] == 1 and not outputs[0]['retain']
+
+
+def test_recognition_failure_never_forwards_raw_exception(monkeypatch, make_client):
+    from dataclasses import replace
+    fake = FakeMqttClient()
+    monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+    def fail(*args):
+        raise RuntimeError('https://provider/private-api-key private-photo')
+    client = make_client(replace(build_config(), notify_errors=True), SimpleNamespace(process_message=fail))
+    client._on_message(fake, None, FakeMessage('yaic/input/door/image', b'photo'))
+    client._jobs.join()
+    outputs = [json.loads(row['payload']) for row in fake.published if row['topic'] == 'yaic/output']
+    assert len(outputs) == 1 and outputs[0]['event_id']
+    assert outputs[0]['error'] == {'code': 'processing_error'}
+    assert 'private-api-key' not in json.dumps(outputs)
+
+
+def test_failure_notifications_default_off(monkeypatch, make_client):
+    fake = FakeMqttClient()
+    monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+    def fail(*args):
+        raise ValueError('private')
+    client = make_client(build_config(), SimpleNamespace(process_message=fail))
+    client._on_message(fake, None, FakeMessage('yaic/input/door/image', b'photo'))
+    client._jobs.join()
+    assert not any(row['topic'] == 'yaic/output' for row in fake.published)
+
+
+def test_recovered_http_error_does_not_notify(monkeypatch, make_client):
+    from dataclasses import replace
+    from yaic.processor import Processor
+    from yaic.vlm_client import VlmClient
+    import requests
+    fake = FakeMqttClient()
+    monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+    calls = []
+    def post(*args, **kwargs):
+        calls.append(1)
+        response = requests.Response()
+        response.status_code = 503 if len(calls) == 1 else 200
+        response._content = b'{"choices":[{"message":{"content":"{\\"label\\":\\"empty\\",\\"person\\":{\\"count\\":0}}"}}]}'
+        return response
+    monkeypatch.setattr('yaic.vlm_client.requests.post', post)
+    monkeypatch.setattr('yaic.vlm_client.time.sleep', lambda _: None)
+    client = make_client(replace(build_config(), notify_errors=True), Processor(VlmClient('key')))
+    client._on_message(fake, None, FakeMessage('yaic/input/door/image', b'photo'))
+    client._jobs.join()
+    outputs = [json.loads(row['payload']) for row in fake.published if row['topic'] == 'yaic/output']
+    assert len(calls) == 2 and len(outputs) == 1
+    assert outputs[0]['label'] == 'empty' and 'error' not in outputs[0]
+
+
+@pytest.mark.parametrize('kind', ['binary', 'base64', 'url'])
+def test_error_preserves_exact_image_used_for_analysis(monkeypatch, make_client, kind):
+    import base64
+    from dataclasses import replace
+    from yaic.processor import Processor
+    from yaic.vlm_client import VlmHttpError
+    image = b'\xff\xd8original-camera-bytes\xff\xd9'
+    fake = FakeMqttClient()
+    monkeypatch.setattr('paho.mqtt.client.Client', lambda: fake)
+    class Model:
+        def classify_image(self, incoming):
+            assert incoming == image
+            raise VlmHttpError(503, 3, 'classify')
+    fetches = []
+    if kind == 'binary':
+        raw = image
+    else:
+        data = {'event_id': 'failed-frame'}
+        if kind == 'base64':
+            data['image_b64'] = base64.b64encode(image).decode()
+        else:
+            data['image_url'] = 'https://camera/frame'
+            def fetch(msg):
+                fetches.append(1)
+                return image if len(fetches) == 1 else b'newer-frame'
+            monkeypatch.setattr('yaic.processor.fetch_image_bytes', fetch)
+        raw = json.dumps(data).encode()
+    client = make_client(replace(build_config(), notify_errors=True), Processor(Model()))
+    client._on_message(fake, None, FakeMessage('yaic/input/door/image', raw))
+    client._jobs.join()
+    result = next(json.loads(row['payload']) for row in fake.published if row['topic'] == 'yaic/output')
+    assert base64.b64decode(result['image_b64'], validate=True) == image
+    assert result['error']['http_status'] == 503
+    if kind == 'url':
+        assert len(fetches) == 1
