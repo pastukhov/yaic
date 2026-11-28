@@ -80,7 +80,10 @@ def test_process_json_payload_with_device():
             "count": 1,
             "description": "one adult",
             "details": [
-                {"age_group": "adult", "gender": "male", "appearance": "unknown", "role": "unknown"}
+                {
+                    "age_group": "adult", "gender": "male", "appearance": "unknown",
+                    "role": "unknown", "direction": "unknown",
+                }
             ],
             "age_summary": "1 adult",
             "gender_summary": "1 male",

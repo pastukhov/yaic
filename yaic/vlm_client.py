@@ -3,10 +3,12 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
+from email.utils import parsedate_to_datetime
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import requests
@@ -19,12 +21,22 @@ OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "openrouter/auto"
 
 
+_DIRECTION_INSTRUCTIONS = (
+    "For each person, estimate direction relative to the door camera from body orientation. "
+    "Use departing when their back faces the camera, approaching when their chest or face is toward the "
+    "camera, and unknown when orientation is unclear or sideways. A stationary person facing the camera still counts as approaching. Never translate these codes. "
+    "In person.description, mention each clear direction in the requested language. "
+    "For Russian, use \"подходит к двери\" or \"отходит от двери\".\n"
+)
+
+
 @dataclass(frozen=True)
 class PersonDetail:
     age_group: str
     gender: str
     appearance: str
     role: str
+    direction: str = UNKNOWN
 
     def to_payload(self) -> dict[str, str]:
         return {
@@ -32,6 +44,7 @@ class PersonDetail:
             "gender": self.gender,
             "appearance": self.appearance,
             "role": self.role,
+            "direction": self.direction,
         }
 
 
@@ -71,6 +84,22 @@ class ClassificationResult:
         }
 
 
+class VlmHttpError(requests.HTTPError):
+    def __init__(self, status_code: int, attempts: int, operation: str) -> None:
+        self.status_code = status_code
+        self.attempts = attempts
+        self.operation = operation
+        super().__init__(f"VLM API HTTP error (status={status_code}, attempts={attempts})")
+
+
+class _VlmTransportError(requests.RequestException):
+    """Safe transport failure; original exception text can contain credentials."""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"VLM transport error ({error_type})")
+
+
 class VlmClient:
     def __init__(
         self,
@@ -105,7 +134,47 @@ class VlmClient:
             detail_data = self._post_image(image_bytes, prompt=detail_prompt, operation="details")
             result = self._parse_result(detail_data, fallback=result)
 
+        if result.label == "person" and result.person.count == 1 and len(result.person.details) == 1:
+            result = replace(result, person=self._describe_single_person_direction(image_bytes, result.person))
+
         return result
+
+    def _describe_single_person_direction(self, image_bytes: bytes, person: PersonSummary) -> PersonSummary:
+        detail = person.details[0]
+        direction = detail.direction
+        if direction == UNKNOWN:
+            prompt = (
+                "Inspect the image. For each visible person classify the orientation of their torso "
+                "toward the camera. Front means chest toward camera. Back means back toward camera. "
+                'Side means side-on or unclear. Return only JSON like {"orientations":["front"]}. '
+                "Use only front, back, side. For no people return an empty list."
+            )
+            try:
+                data = self._post_image(image_bytes, prompt, operation="direction")
+            except (requests.RequestException, ValueError):
+                logger.warning("Could not estimate visitor direction")
+                return person
+            orientations = data.get("orientations")
+            if orientations == ["front"]:
+                direction = "approaching"
+            elif orientations == ["back"]:
+                direction = "departing"
+            else:
+                return person
+            detail = replace(detail, direction=direction)
+
+        language = re.split(r"[-_]", self._language.lower(), maxsplit=1)[0]
+        phrases = {
+            "ru": {"approaching": "подходит к двери", "departing": "отходит от двери"},
+            "en": {"approaching": "approaching the door", "departing": "leaving the door"},
+        }
+        description = person.description
+        phrase = phrases.get(language, {}).get(direction)
+        if phrase and (not description or description == UNKNOWN):
+            description = phrase.capitalize()
+        elif phrase and description and phrase not in description.casefold():
+            description = f"{description.rstrip('. ')}. {phrase.capitalize()}."
+        return replace(person, description=description, details=(detail,))
 
     def _post_image(self, image_bytes: bytes, prompt: str | None, operation: str = "classify") -> dict[str, Any]:
         image_b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -138,7 +207,8 @@ class VlmClient:
                         }
                     ],
                 }
-                payload["response_format"] = response_format
+                if response_format is not None:
+                    payload["response_format"] = response_format
                 _log_debug_request(self._endpoint, headers, payload)
                 response = self._request(
                     operation,
@@ -147,32 +217,10 @@ class VlmClient:
                     headers=headers,
                     timeout=self._timeout,
                 )
-                if response.status_code == 400 and response_format:
+                if response.status_code == 400 and response_format and attempt < self._max_retries:
                     logger.info("VLM API rejected response_format; retrying without it")
-                    payload = {
-                        "model": self._model,
-                        "temperature": self._temperature,
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": [
-                                    {
-                                        "type": "image_url",
-                                        "image_url": {"url": image_url},
-                                    },
-                                    {"type": "text", "text": prompt_text},
-                                ],
-                            }
-                        ],
-                    }
-                    _log_debug_request(self._endpoint, headers, payload)
-                    response = self._request(
-                        operation,
-                        self._endpoint,
-                        json=payload,
-                        headers=headers,
-                        timeout=self._timeout,
-                    )
+                    response_format = None
+                    continue
                 _log_debug_response(response)
                 response.raise_for_status()
                 try:
@@ -182,17 +230,15 @@ class VlmClient:
                     raise
                 return self._extract_content_json(response_data)
             except requests.HTTPError:
-                logger.info(
-                    "VLM API HTTP error (status=%s)",
-                    response.status_code if "response" in locals() else "unknown",
-                )
-                raise
-            except requests.RequestException:
-                logger.info("VLM API request failed (attempt %s)", attempt)
+                self._retry_http(response, operation, attempt, backoff)
+                backoff *= 2
+            except requests.RequestException as exc:
                 if attempt == self._max_retries:
-                    logger.exception("VLM API request failed")
+                    exc.attempts = attempt
+                    exc.operation = operation
+                    logger.error("VLM retries exhausted operation=%s attempts=%d", operation, attempt)
                     raise
-                logger.warning("VLM API request failed, retrying (attempt %s)", attempt)
+                logger.warning("VLM retry operation=%s attempt=%d/%d backoff_seconds=%.1f", operation, attempt, self._max_retries, backoff)
                 time.sleep(backoff)
                 backoff *= 2
 
@@ -269,8 +315,9 @@ class VlmClient:
             "Count ALL visible people and set person.count accordingly.\n"
             "details must contain one entry PER person.\n"
             "If no person is visible, set person to {\"count\":0}.\n"
+            f"{_DIRECTION_INSTRUCTIONS}"
             "JSON shape:\n"
-            '{"label":"person","confidence":0.0,"person":{"count":2,"description":"text","details":[{"age_group":"adult","gender":"male","appearance":"text","role":"unknown"},{"age_group":"adult","gender":"female","appearance":"text","role":"unknown"}],"age_summary":"text","gender_summary":"text","role_summary":"text"}}\n'
+            '{"label":"person","confidence":0.0,"person":{"count":2,"description":"text","details":[{"age_group":"adult","gender":"male","appearance":"text","role":"unknown","direction":"approaching"},{"age_group":"adult","gender":"female","appearance":"text","role":"unknown","direction":"departing"}],"age_summary":"text","gender_summary":"text","role_summary":"text"}}\n'
             f"Use language '{self._language}' for text values."
         )
 
@@ -288,8 +335,9 @@ class VlmClient:
             "confidence must be a number from 0.0 to 1.0.\n"
             "If label is person: count ALL visible people, person.count >= 1, one details entry per person.\n"
             "If label is not person: person must be {\"count\":0}.\n"
+            f"{_DIRECTION_INSTRUCTIONS}"
             "JSON shape:\n"
-            '{"label":"person","confidence":0.0,"person":{"count":0,"description":"text","details":[{"age_group":"unknown","gender":"unknown","appearance":"text","role":"unknown"}],"age_summary":"text","gender_summary":"text","role_summary":"text"}}\n'
+            '{"label":"person","confidence":0.0,"person":{"count":1,"description":"text","details":[{"age_group":"unknown","gender":"unknown","appearance":"text","role":"unknown","direction":"approaching"}],"age_summary":"text","gender_summary":"text","role_summary":"text"}}\n'
             f"Use language '{self._language}' for text values."
         )
 
@@ -333,28 +381,30 @@ class VlmClient:
                             ],
                         }
                     ],
-                    "response_format": response_format,
                 }
+                if response_format is not None:
+                    payload["response_format"] = response_format
                 _log_debug_request(self._endpoint, headers, payload)
                 response = self._request(
                     "verify_identity",
                     self._endpoint, json=payload, headers=headers, timeout=self._timeout
                 )
-                if response.status_code == 400:
-                    payload.pop("response_format", None)
-                    response = self._request(
-                        "verify_identity",
-                        self._endpoint, json=payload, headers=headers, timeout=self._timeout
-                    )
+                if response.status_code == 400 and response_format and attempt < self._max_retries:
+                    response_format = None
+                    continue
                 _log_debug_response(response)
                 response.raise_for_status()
                 return self._extract_content_json(response.json())
             except requests.HTTPError:
-                raise
-            except requests.RequestException:
+                self._retry_http(response, "verify_identity", attempt, backoff)
+                backoff *= 2
+            except requests.RequestException as exc:
                 if attempt == self._max_retries:
+                    exc.attempts = attempt
+                    exc.operation = "verify_identity"
+                    logger.error("VLM retries exhausted operation=verify_identity attempts=%d", attempt)
                     raise
-                logger.warning("verify_same_person request failed, retrying (attempt %s)", attempt)
+                logger.warning("VLM retry operation=verify_identity attempt=%d/%d backoff_seconds=%.1f", attempt, self._max_retries, backoff)
                 time.sleep(backoff)
                 backoff *= 2
 
@@ -367,14 +417,51 @@ class VlmClient:
         """
         return self._post_image(image_bytes, prompt=prompt, operation="role")
 
+    def _retry_http(self, response, operation: str, attempt: int, backoff: float) -> None:
+        status = response.status_code
+        if (status != 429 and not 500 <= status <= 599) or attempt >= self._max_retries:
+            raise VlmHttpError(status, attempt, operation) from None
+        delay = backoff
+        value = getattr(response, "headers", {}).get("Retry-After")
+        if isinstance(value, str):
+            try:
+                if re.fullmatch(r"[0-9]+", value.strip()):
+                    retry_after = float(value.strip())
+                else:
+                    when = parsedate_to_datetime(value)
+                    if when.tzinfo is None:
+                        raise ValueError("Retry-After date has no timezone")
+                    retry_after = when.timestamp() - time.time()
+                if math.isfinite(retry_after):
+                    delay = max(delay, retry_after)
+            except (ValueError, TypeError, OverflowError):
+                pass
+        logger.warning(
+            "VLM HTTP retry operation=%s status=%d attempt=%d/%d delay_seconds=%.3f",
+            operation, status, attempt, self._max_retries, delay,
+        )
+        time.sleep(delay)
+
     def _request(self, operation, *args, **kwargs):
         # Every HTTP response is accounted for before status/content handling.
         with self._metrics.stage('vlm_' + operation) as observation:
+            # A dead connection should not consume the full inference read budget.
+            kwargs["timeout"] = (min(10.0, self._timeout), self._timeout)
+            started = time.monotonic()
             try:
                 response = requests.post(*args, **kwargs)
-            except requests.RequestException:
+            except requests.RequestException as exc:
                 self._metrics.calls.labels(operation, 'transport_error').inc()
-                raise
+                error_type = type(exc).__name__
+                logger.warning(
+                    "VLM request failed operation=%s error_type=%s elapsed_seconds=%.3f",
+                    operation, error_type, time.monotonic() - started,
+                )
+                raise _VlmTransportError(error_type) from None
+            logger.info(
+                "VLM response operation=%s status=%d elapsed_seconds=%.3f",
+                operation, response.status_code, time.monotonic() - started,
+            )
             outcome = 'success' if response.status_code < 400 else 'http_error'
             self._metrics.calls.labels(operation, outcome).inc()
             if response.status_code >= 400:
@@ -445,12 +532,14 @@ def _parse_details(raw_details: Any) -> tuple[PersonDetail, ...]:
     for item in raw_details:
         if not isinstance(item, dict):
             continue
+        direction = _coerce_str(item.get("direction"))
         details.append(
             PersonDetail(
                 age_group=_coerce_str(item.get("age_group")) or UNKNOWN,
                 gender=_coerce_str(item.get("gender")) or UNKNOWN,
                 appearance=_coerce_str(item.get("appearance")) or UNKNOWN,
                 role=_coerce_str(item.get("role")) or UNKNOWN,
+                direction=direction if direction in ("approaching", "departing") else UNKNOWN,
             )
         )
     return tuple(details)
@@ -616,3 +705,19 @@ def _mask_api_key(value: str) -> str:
     if len(token) <= 8:
         return "*" * len(token)
     return f"{token[:4]}***{token[-4:]}"
+
+
+def safe_error_details(exc: Exception) -> dict[str, Any]:
+    """Allowlisted diagnostics for MQTT/Telegram; never copy exception text."""
+    if isinstance(exc, VlmHttpError):
+        return {"code": "http_error", "http_status": exc.status_code,
+                "attempts": exc.attempts, "operation": exc.operation}
+    if isinstance(exc, _VlmTransportError):
+        code = {"ReadTimeout": "read_timeout", "ConnectTimeout": "connect_timeout",
+                "SSLError": "tls_error", "ConnectionError": "connection_error"}.get(
+                    exc.error_type, "connection_error")
+        result = {"code": code}
+        if hasattr(exc, "attempts"):
+            result.update(attempts=exc.attempts, operation=exc.operation)
+        return result
+    return {"code": "invalid_response" if isinstance(exc, ValueError) else "processing_error"}

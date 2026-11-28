@@ -89,7 +89,8 @@ Standalone classification only requires `YAIC_LANGUAGE` and working VLM settings
 | VLM_ENDPOINT | OpenAI-compatible endpoint (default: `https://openrouter.ai/api/v1/chat/completions`) | no |
 | VLM_MODEL | model name (default: `openrouter/auto` — automatic selection) | no |
 | YAIC_LANGUAGE | response language (ISO 639) | yes |
-| YAIC_INFERENCE_TIMEOUT | VLM request timeout in seconds (default `60`) | no |
+| YAIC_NOTIFY_ERRORS | publish safe `recognition_failed` text diagnostics to the output topic (default `false`) | no |
+| YAIC_INFERENCE_TIMEOUT | VLM read timeout in seconds (default `60`); connect timeout is capped at `10` seconds | no |
 | YAIC_INFERENCE_TEMPERATURE | VLM temperature (default `0.1`) | no |
 | LOG_LEVEL | logging level | no |
 
@@ -191,9 +192,13 @@ If the API does not provide these fields, yaic requests a richer response; other
 
 ## Notes
 
-- MQTT uses QoS 1 and auto-reconnect.
+- MQTT uses QoS 1 and auto-reconnect. Analysis runs in one worker, keeping the network loop responsive.
+- Up to eight images wait in memory behind the active analysis. A full queue rejects new images with an error log and operation status. This queue is not persistent.
+- Shutdown cancels queued images, waits up to five seconds for the active analysis, and suppresses late results. Restart is blocked while the previous worker is still finishing.
 - The output payload always includes `label`, `confidence`, and `person`.
-- VLM requests are retried with exponential backoff on network errors.
+- Each VLM operation makes at most three HTTP requests, including the HTTP 400 compatibility retry without `response_format`. Network failures, HTTP 429 and all 5xx statuses are retried. The default pauses are one and two seconds; a valid `Retry-After` (seconds or HTTP date) can extend them. Other 4xx errors stop immediately.
+- Logs include the operation, error type or HTTP status, elapsed time, and retry attempt without raw transport error text.
+- With `YAIC_NOTIFY_ERRORS=true`, a final processing failure publishes a non-retained `recognition_failed` event on the configured output topic. It contains source, event ID, timestamp and safe structured `error` fields (`code`, optional `http_status`, `attempts`, `operation`); it includes the original analyzed image in `image_b64` when available and within the output limit, but never raw exception text or a provider response body. If the image cannot fit, `image_unavailable=output_too_large` accompanies the text error. A recovered request produces only its normal result. Set the flag back to `false` to disable these debug notifications.
 - `VLM_MODEL=openrouter/auto` lets OpenRouter pick the best available vision model automatically.
 
 ## E2E scenario

@@ -183,6 +183,7 @@ def test_all_vlm_operations_report_usage(monkeypatch):
     payloads = [
         {"label": "person", "confidence": 0.9, "person": {"count": 1}},
         {"label": "person", "person": {"count": 1, "details": [{"role": "stranger"}]}},
+        {"orientations": ["front"]},
         {"role": "stranger"},
         {"same_person": False},
     ]
@@ -211,7 +212,7 @@ def test_all_vlm_operations_report_usage(monkeypatch):
     client.classify_image(b"image")
     client.classify_role(b"image", "prompt")
     client.verify_same_person(b"ref", b"query", "private-name")
-    for operation in ("classify", "details", "role", "verify_identity"):
+    for operation in ("classify", "details", "direction", "role", "verify_identity"):
         assert (
             m.registry.get_sample_value(
                 "yaic_vlm_tokens_total",

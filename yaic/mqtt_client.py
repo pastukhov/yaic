@@ -3,6 +3,10 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import queue
+import threading
+import re
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -14,12 +18,16 @@ from .mqtt_topics import (
     build_output_topic,
     build_status_topic,
 )
-from .processor import Processor
+from .vlm_client import safe_error_details
+from .processor import Processor, ProcessingFailure
 
 logger = logging.getLogger(__name__)
 
 
 class MqttClient:
+    _QUEUE_SIZE = 8
+    _SHUTDOWN_TIMEOUT = 5.0
+
     def __init__(self, config: Config, processor: Processor, metrics=None) -> None:
         from .metrics import metrics as default_metrics
         self._metrics = metrics if metrics is not None else default_metrics
@@ -32,20 +40,82 @@ class MqttClient:
         self._client.reconnect_delay_set(min_delay=1, max_delay=30)
         self._known_sources: set[str] = set()
         self._log_handler: logging.Handler | None = None
+        self._jobs: queue.Queue[tuple[str, bytes]] = queue.Queue(self._QUEUE_SIZE)
+        self._stopping = threading.Event()
+        self._lifecycle = threading.RLock()
+        self._control = threading.RLock()
+        self._worker: threading.Thread | None = None
+        self._accepting = False
 
     def start(self) -> None:
-        logger.info("Connecting to MQTT broker %s:%s", self._config.mqtt_host, self._config.mqtt_port)
-        self._attach_log_handler()
-        self._client.connect_async(self._config.mqtt_host, self._config.mqtt_port, keepalive=60)
-        self._client.loop_start()
+        with self._control:
+            self._start()
+
+    def _start(self) -> None:
+        with self._lifecycle:
+            if self._accepting:
+                return
+            if self._worker is not None and self._worker.is_alive():
+                raise RuntimeError("Previous image worker is still stopping")
+            self._stopping.clear()
+            self._worker = threading.Thread(target=self._run_worker, name="yaic-images", daemon=True)
+            self._accepting = True
+            self._worker.start()
+            logger.info("Connecting to MQTT broker %s:%s", self._config.mqtt_host, self._config.mqtt_port)
+            self._attach_log_handler()
+        try:
+            self._client.connect_async(self._config.mqtt_host, self._config.mqtt_port, keepalive=60)
+            self._client.loop_start()
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self) -> None:
-        logger.info("Stopping MQTT client")
-        for source_id in sorted(self._known_sources):
-            self._publish_status(source_id, "offline")
-        self._detach_log_handler()
+        with self._control:
+            self._stop()
+
+    def _stop(self) -> None:
+        with self._lifecycle:
+            if not self._accepting:
+                return
+            self._accepting = False
+            self._stopping.set()
+            cancelled = 0
+            while True:
+                try:
+                    self._jobs.get_nowait()
+                except queue.Empty:
+                    break
+                self._jobs.task_done()
+                cancelled += 1
+        if cancelled:
+            logger.warning("Cancelled queued images on shutdown count=%d", cancelled)
+        if self._worker is not None:
+            self._worker.join(self._SHUTDOWN_TIMEOUT)
+            if self._worker.is_alive():
+                logger.warning("Image worker still stopping; its result will be discarded")
+        with self._lifecycle:
+            for source_id in sorted(self._known_sources):
+                self._publish_status(source_id, "offline")
+            self._detach_log_handler()
+        # Joining the network thread while holding its callback lock deadlocks.
         self._client.disconnect()
         self._client.loop_stop()
+
+    def _run_worker(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                source_id, payload = self._jobs.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                if not self._stopping.is_set():
+                    self._process_image(source_id, payload)
+            except Exception as exc:
+                # A publication failure must not terminate the worker.
+                logger.error("Image worker failed error_type=%s", type(exc).__name__)
+            finally:
+                self._jobs.task_done()
 
     def _on_connect(self, client: mqtt.Client, userdata: Any, flags: dict[str, Any], rc: int) -> None:
         self._metrics.mqtt_connected.set(int(rc == 0))
@@ -53,8 +123,9 @@ class MqttClient:
             logger.error("MQTT connection failed with rc=%s", rc)
             return
         logger.info("MQTT connected; subscribing to %s", self._config.mqtt_topic_in)
-        for source_id in sorted(self._known_sources):
-            self._publish_status(source_id, "online")
+        with self._lifecycle:
+            for source_id in sorted(self._known_sources):
+                self._publish_status(source_id, "online")
         client.subscribe(self._config.mqtt_topic_in, qos=1)
         status_prefix = self._config.mqtt_topic_status.rstrip("/")
         client.subscribe(f"{status_prefix}/+", qos=1)
@@ -67,25 +138,39 @@ class MqttClient:
             logger.info("MQTT disconnected")
 
     def _on_message(self, client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
-        source_id = self._extract_source_id(msg.topic)
-        if source_id is None:
-            status_source = self._extract_status_source_id(msg.topic)
-            if status_source:
-                self._register_source(status_source)
-            else:
-                logger.warning("Ignoring MQTT message on unexpected topic %s", msg.topic)
-            return
+        with self._lifecycle:
+            if not self._accepting:
+                return
+            source_id = self._extract_source_id(msg.topic)
+            if source_id is None:
+                status_source = self._extract_status_source_id(msg.topic)
+                if status_source:
+                    self._register_source(status_source)
+                else:
+                    logger.warning("Ignoring MQTT message on unexpected topic %s", msg.topic)
+                return
+            self._register_source(source_id)
+            try:
+                self._jobs.put_nowait((source_id, bytes(msg.payload)))
+            except queue.Full:
+                logger.error("Image queue full; rejected source=%s", source_id)
+                self._publish_operation_status(source_id, "error")
 
-        self._register_source(source_id)
-        logger.info("Processing image from source=%s bytes=%d", source_id, len(msg.payload))
+    def _process_image(self, source_id: str, image_payload: bytes) -> None:
+        logger.info("Processing image from source=%s bytes=%d", source_id, len(image_payload))
         try:
             self._publish_operation_status(source_id, "processing")
-            result = self._processor.process_message(msg.payload, source_id)
-        except Exception:
-            logger.exception("Failed to process MQTT message from source=%s", source_id)
-            self._publish_operation_status(source_id, "error")
+            result = self._processor.process_message(image_payload, source_id)
+        except Exception as exc:
+            logger.error("Failed to process MQTT message from source=%s error_type=%s", source_id, type(exc).__name__)
+            if not self._stopping.is_set():
+                self._publish_operation_status(source_id, "error")
+                if self._config.notify_errors:
+                    self._publish_recognition_error(source_id, image_payload, exc)
             return
 
+        if self._stopping.is_set():
+            return
         try:
             output = {
                 **result.payload,
@@ -115,21 +200,58 @@ class MqttClient:
             source_id, label, confidence, person_count, output_topic,
         )
 
+        with self._lifecycle:
+            if self._stopping.is_set():
+                return
+            try:
+                info = self._publish("output", output_topic, payload=payload, qos=1, retain=False)
+            except Exception as exc:
+                # Exception messages can contain payload data; log only their type.
+                logger.error(
+                    "Output publish raised for source=%s error_type=%s",
+                    source_id, type(exc).__name__,
+                )
+                self._publish_operation_status(source_id, "error")
+                return
+            if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                logger.error("Output publish failed for source=%s rc=%s", source_id, info.rc)
+                self._publish_operation_status(source_id, "error")
+                return
+            self._publish_operation_status(source_id, "idle")
+
+    def _publish_recognition_error(self, source_id: str, payload: bytes, exc: Exception) -> None:
+        event_id = exc.event_id if isinstance(exc, ProcessingFailure) else None
+        image_bytes = exc.image_bytes if isinstance(exc, ProcessingFailure) else None
+        original_error = exc.original_error if isinstance(exc, ProcessingFailure) else exc
         try:
-            info = self._publish("output", output_topic, payload=payload, qos=1, retain=False)
-        except Exception as exc:
-            # Exception messages can contain payload data; log only their type.
-            logger.error(
-                "Output publish raised for source=%s error_type=%s",
-                source_id, type(exc).__name__,
-            )
-            self._publish_operation_status(source_id, "error")
+            data = json.loads(payload)
+            candidate = data.get("event_id") if isinstance(data, dict) else None
+            if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", candidate):
+                event_id = candidate
+        except (ValueError, UnicodeError, RecursionError):
+            pass
+        output = {
+            "event_type": "recognition_failed", "source": source_id,
+            "event_id": event_id or uuid.uuid4().hex,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "error": safe_error_details(original_error),
+        }
+        if image_bytes is not None:
+            output["image_b64"] = base64.b64encode(image_bytes).decode("ascii")
+        serialized = json.dumps(output, separators=(",", ":"))
+        if len(serialized.encode("utf-8")) > self._config.mqtt_max_output_bytes:
+            output.pop("image_b64", None)
+            output["image_unavailable"] = "output_too_large"
+            serialized = json.dumps(output, separators=(",", ":"))
+        if len(serialized.encode("utf-8")) > self._config.mqtt_max_output_bytes:
+            logger.error("Recognition error notification exceeds output limit")
             return
-        if info.rc != mqtt.MQTT_ERR_SUCCESS:
-            logger.error("Output publish failed for source=%s rc=%s", source_id, info.rc)
-            self._publish_operation_status(source_id, "error")
-            return
-        self._publish_operation_status(source_id, "idle")
+        with self._lifecycle:
+            if not self._stopping.is_set():
+                info = self._publish("error", build_output_topic(self._config, source_id),
+                                     payload=serialized, qos=1, retain=False)
+                if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                    logger.error("Recognition error notification publish failed rc=%s", info.rc)
 
     def _extract_source_id(self, topic: str) -> str | None:
         template = self._config.mqtt_topic_in.split("/")
@@ -169,11 +291,14 @@ class MqttClient:
         self._publish("status", build_status_topic(self._config, source_id), payload=status, qos=1, retain=True)
 
     def _publish_operation_status(self, source_id: str, status: str) -> None:
-        payload = json.dumps(
-            {"source": source_id, "status": status, "timestamp": datetime.now(timezone.utc).isoformat()},
-            separators=(",", ":"),
-        )
-        self._publish("operation", build_operation_status_topic(self._config, source_id), payload=payload, qos=1)
+        with self._lifecycle:
+            if self._stopping.is_set():
+                return
+            payload = json.dumps(
+                {"source": source_id, "status": status, "timestamp": datetime.now(timezone.utc).isoformat()},
+                separators=(",", ":"),
+            )
+            self._publish("operation", build_operation_status_topic(self._config, source_id), payload=payload, qos=1)
 
     def _publish(self, kind, *args, **kwargs):
         try:

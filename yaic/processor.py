@@ -55,6 +55,16 @@ class ProcessingResult:
     people: tuple[PersonDetail, ...]
 
 
+class ProcessingFailure(Exception):
+    """A failed analysis with the exact input image retained for diagnostics."""
+
+    def __init__(self, image_bytes: bytes, event_id: str | None, original_error: Exception) -> None:
+        super().__init__("Image processing failed")
+        self.image_bytes = image_bytes
+        self.event_id = event_id
+        self.original_error = original_error
+
+
 class Processor:
     def __init__(
         self,
@@ -76,6 +86,13 @@ class Processor:
     def _process_message(self, payload: bytes, source_id: str) -> ProcessingResult:
         with self._metrics.stage("extract_image"):
             image_bytes, device, event_id = self._extract_image(payload)
+        try:
+            return self._analyze_image(image_bytes, device, event_id, source_id)
+        except Exception as exc:
+            raise ProcessingFailure(image_bytes, event_id, exc) from None
+
+    def _analyze_image(self, image_bytes: bytes, device: str | None,
+                       event_id: str | None, source_id: str) -> ProcessingResult:
         with self._metrics.stage("classification"):
             result = self._qwen.classify_image(image_bytes)
 

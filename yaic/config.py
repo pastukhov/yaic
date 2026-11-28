@@ -22,6 +22,7 @@ class Config:
     mqtt_max_output_bytes: int = 16777216
     inference_timeout: float = 60.0
     inference_temperature: float = 0.1
+    notify_errors: bool = False
     # Face recognition (optional; disabled when chroma_host is empty)
     chroma_host: str = ""
     chroma_port: int = 8000
@@ -86,6 +87,7 @@ def load_config(*, require_mqtt: bool = True) -> Config:
     api_port = int(os.getenv("API_PORT", "8080"))
 
     return Config(
+        notify_errors=os.getenv("YAIC_NOTIFY_ERRORS", "false").lower() == "true",
         mqtt_host=mqtt_host or "",
         mqtt_port=mqtt_port,
         mqtt_max_output_bytes=mqtt_max_output_bytes,
