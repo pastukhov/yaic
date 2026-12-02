@@ -4,15 +4,20 @@ import base64
 import json
 import logging
 import queue
-import threading
 import re
+import secrets
+import sqlite3
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 import paho.mqtt.client as mqtt
+from paho.mqtt.packettypes import PacketTypes
 
 from .config import Config
+from .identity_review import IdentityReview, review_source, review_topic
 from .mqtt_topics import (
     build_operation_status_topic,
     build_output_topic,
@@ -33,7 +38,11 @@ class MqttClient:
         self._metrics = metrics if metrics is not None else default_metrics
         self._config = config
         self._processor = processor
-        self._client = mqtt.Client()
+        self._identity_review = IdentityReview(config) if config.identity_review_dir else None
+        if config.mqtt_protocol not in {"3.1.1", "5"}:
+            raise ValueError("MQTT_PROTOCOL must be 3.1.1 or 5")
+        self._mqtt5 = config.mqtt_protocol == "5"
+        self._client = mqtt.Client(protocol=mqtt.MQTTv5) if self._mqtt5 else mqtt.Client()
         self._client.on_connect = self._on_connect
         self._client.on_message = self._on_message
         self._client.on_disconnect = self._on_disconnect
@@ -103,7 +112,14 @@ class MqttClient:
         self._client.loop_stop()
 
     def _run_worker(self) -> None:
+        next_prune = time.monotonic() + 60
         while not self._stopping.is_set():
+            if self._identity_review is not None and time.monotonic() >= next_prune:
+                try:
+                    self._identity_review.prune()
+                except (OSError, sqlite3.Error) as exc:
+                    logger.warning("Identity archive maintenance failed error_type=%s", type(exc).__name__)
+                next_prune = time.monotonic() + 60
             try:
                 source_id, payload = self._jobs.get(timeout=0.1)
             except queue.Empty:
@@ -117,7 +133,7 @@ class MqttClient:
             finally:
                 self._jobs.task_done()
 
-    def _on_connect(self, client: mqtt.Client, userdata: Any, flags: dict[str, Any], rc: int) -> None:
+    def _on_connect(self, client: mqtt.Client, userdata: Any, flags: dict[str, Any], rc: int, properties=None) -> None:
         self._metrics.mqtt_connected.set(int(rc == 0))
         if rc != 0:
             logger.error("MQTT connection failed with rc=%s", rc)
@@ -127,10 +143,16 @@ class MqttClient:
             for source_id in sorted(self._known_sources):
                 self._publish_status(source_id, "online")
         client.subscribe(self._config.mqtt_topic_in, qos=1)
+        if self._identity_review is not None:
+            for topic in self._identity_review.subscriptions:
+                if self._mqtt5:
+                    client.subscribe(topic, options=mqtt.SubscribeOptions(qos=1, retainAsPublished=True))
+                else:
+                    client.subscribe(topic, qos=1)
         status_prefix = self._config.mqtt_topic_status.rstrip("/")
         client.subscribe(f"{status_prefix}/+", qos=1)
 
-    def _on_disconnect(self, client: mqtt.Client, userdata: Any, rc: int) -> None:
+    def _on_disconnect(self, client: mqtt.Client, userdata: Any, rc: int, properties=None) -> None:
         self._metrics.mqtt_connected.set(0)
         if rc != 0:
             logger.warning("MQTT disconnected unexpectedly (rc=%s)", rc)
@@ -138,6 +160,11 @@ class MqttClient:
             logger.info("MQTT disconnected")
 
     def _on_message(self, client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
+        review = review_source(msg.topic) if self._identity_review is not None else None
+        if review is not None:
+            if self._accepting and not msg.retain:
+                self._on_identity_review(review, msg.payload, msg.properties if self._mqtt5 else None)
+            return
         with self._lifecycle:
             if not self._accepting:
                 return
@@ -155,6 +182,31 @@ class MqttClient:
             except queue.Full:
                 logger.error("Image queue full; rejected source=%s", source_id)
                 self._publish_operation_status(source_id, "error")
+
+    def _on_identity_review(self, source: str, payload: bytes, properties=None) -> None:
+        store = self._identity_review
+        try:
+            ack = store.apply(source, payload,
+                              response_topic=getattr(properties, "ResponseTopic", None),
+                              correlation_data=getattr(properties, "CorrelationData", None))
+            if ack is not None:
+                native = self._review_properties(ack["feedback_id"])
+                info = self._publish("identity_review", store.ack_topic,
+                                     payload=json.dumps(ack, separators=(",", ":")),
+                                     qos=1, retain=False, **native)
+                if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                    logger.warning("Identity review acknowledgment publish failed rc=%s", info.rc)
+        except Exception as exc:
+            logger.warning("Identity review failed error_type=%s", type(exc).__name__)
+
+    def _review_properties(self, correlation_id: str, response_topic: str | None = None) -> dict:
+        if not self._mqtt5:
+            return {}
+        properties = mqtt.Properties(PacketTypes.PUBLISH)
+        properties.CorrelationData = correlation_id.encode("utf-8")
+        if response_topic is not None:
+            properties.ResponseTopic = response_topic
+        return {"properties": properties}
 
     def _process_image(self, source_id: str, image_payload: bytes) -> None:
         logger.info("Processing image from source=%s bytes=%d", source_id, len(image_payload))
@@ -191,6 +243,25 @@ class MqttClient:
             self._publish_operation_status(source_id, "error")
             return
 
+        native = {}
+        if self._identity_review is not None and self._identity_review.supports_source(source_id):
+            sample_id = secrets.token_hex(32)
+            response_topic = review_topic(source_id)
+            output["sample_id"] = sample_id
+            output["feedback"] = {
+                "type": "identity_review", "reply_to": response_topic,
+            }
+            review_payload = json.dumps(output, separators=(",", ":"))
+            if len(review_payload.encode("utf-8")) <= self._config.mqtt_max_output_bytes:
+                try:
+                    saved = self._identity_review.archive(sample_id, source_id, result.image_bytes, result.payload)
+                except (OSError, sqlite3.Error) as exc:
+                    logger.warning("Identity review archive failed error_type=%s", type(exc).__name__)
+                else:
+                    if saved:
+                        payload = review_payload
+                        native = self._review_properties(sample_id, response_topic)
+
         label = result.payload.get("label", "unknown")
         confidence = result.payload.get("confidence", 0.0)
         person_count = result.payload.get("person", {}).get("count", 0)
@@ -204,7 +275,7 @@ class MqttClient:
             if self._stopping.is_set():
                 return
             try:
-                info = self._publish("output", output_topic, payload=payload, qos=1, retain=False)
+                info = self._publish("output", output_topic, payload=payload, qos=1, retain=False, **native)
             except Exception as exc:
                 # Exception messages can contain payload data; log only their type.
                 logger.error(

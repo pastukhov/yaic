@@ -39,8 +39,8 @@ class FakeMqttClient:
         )
         return SimpleNamespace(rc=0)
 
-    def subscribe(self, topic, qos=0):
-        self.subscriptions.append((topic, qos))
+    def subscribe(self, topic, qos=0, options=None):
+        self.subscriptions.append((topic, options.QoS if options is not None else qos))
 
     def connect_async(self, host, port, keepalive=60):
         return None
@@ -622,3 +622,219 @@ def test_error_preserves_exact_image_used_for_analysis(monkeypatch, make_client,
     assert result['error']['http_status'] == 503
     if kind == 'url':
         assert len(fetches) == 1
+
+
+def test_identity_review_correction_survives_restart_and_feeds_learning(monkeypatch, make_client, tmp_path):
+    import base64
+    from dataclasses import replace
+    from zoneinfo import ZoneInfo
+    from yaic.face_learning import _read_samples, _registry_names
+
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    image = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+        "/x8AAwMCAO+jRzUAAAAASUVORK5CYII="
+    )
+    result = ProcessingResult({"source": "door", "person": {}}, image, ())
+    processor = SimpleNamespace(process_message=lambda *args: result)
+    config = replace(build_config(), identity_review_dir=str(tmp_path))
+    client = make_client(config, processor)
+    client._on_connect(fake, None, {}, 0)
+    assert ("yaic/+/identity/review", 1) in fake.subscriptions
+    client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"raw"))
+    client._jobs.join()
+    notice = next(json.loads(p["payload"]) for p in fake.published if p["topic"] == "yaic/output")
+    assert notice["feedback"] == {"type": "identity_review", "reply_to": "yaic/door/identity/review"}
+    assert base64.b64decode(notice["image_b64"]) == image
+    client.stop()
+    client = make_client(config, processor)
+
+    def send(feedback_id, revision, label, *, retain=False, source="door", ack_to="mqtt2t/feedback/ack"):
+        message = SimpleNamespace(topic=f"yaic/{source}/identity/review", retain=retain, payload=json.dumps(
+            {"feedback_id": feedback_id, "sample_id": notice["sample_id"],
+             "revision": revision, "label": label, "ack_to": ack_to}).encode())
+        client._on_message(fake, None, message)
+
+    send("retained", 5, {"kind": "unknown"}, retain=True)
+    send("redirect", 5, {"kind": "unknown"}, ack_to="other/ack")
+    assert not [p for p in fake.published if p["topic"].endswith("/ack")]
+    send("wrong-source", 4, {"kind": "known", "name": "Мария"}, source="other")
+    send("correction", 2, {"kind": "known", "name": "Мария"})
+    send("late", 1, {"kind": "unknown"})
+    send("correction", 2, {"kind": "known", "name": "Мария"})
+    acks = [p for p in fake.published if p["topic"] == "mqtt2t/feedback/ack"]
+    assert all(p["qos"] == 1 and p["retain"] is False for p in acks)
+    assert [json.loads(p["payload"])["status"] for p in acks] == [
+        "invalid", "applied", "stale", "applied",
+    ]
+    assert acks[1] == acks[3]
+
+    database = tmp_path / "feedback.sqlite3"
+    assert _registry_names(database) == {"Мария"}
+    class Embedder:
+        def get(self, data, *, quality):
+            assert data == image and quality
+            return [1.0]
+    samples, _, _ = _read_samples(database, tmp_path / "samples", Embedder(), 10, 1024, ZoneInfo("UTC"))
+    assert [(s.key, s.kind, s.identity) for s in samples] == [(notice["sample_id"], "known", "Мария")]
+
+
+def test_identity_review_archive_full_preserves_legacy_result_and_expired_receipt(monkeypatch, make_client, tmp_path):
+    from dataclasses import replace
+    import sqlite3
+
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    now = 100.0
+    monkeypatch.setattr("yaic.identity_review.time.time", lambda: now)
+    image = bytes.fromhex("ffd8ffe0ffd9")
+    result = ProcessingResult({"source": "door", "person": {}}, image, ())
+    processor = SimpleNamespace(process_message=lambda *args: result)
+    config = replace(build_config(), identity_review_dir=str(tmp_path), identity_review_max_samples=1,
+                     identity_review_min_free_bytes=0, identity_review_ttl_seconds=10)
+    client = make_client(config, processor)
+
+    def publish_frame():
+        client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"frame"))
+        client._jobs.join()
+        return [json.loads(p["payload"]) for p in fake.published if p["topic"] == "yaic/output"][-1]
+
+    first = publish_frame()
+    second = publish_frame()
+    assert "sample_id" in first
+    assert second == {"source": "door", "person": {}, "image_b64": "/9j/4P/Z"}
+    now = 111.0
+    command = {"feedback_id": "expired", "sample_id": first["sample_id"], "revision": 1,
+               "ack_to": "mqtt2t/feedback/ack", "label": {"kind": "unknown"}}
+    client._on_message(fake, None, SimpleNamespace(
+        topic="yaic/door/identity/review", retain=False, payload=json.dumps(command).encode(),
+    ))
+    assert json.loads(fake.published[-1]["payload"])["status"] == "sample_expired"
+    assert publish_frame()["sample_id"] != first["sample_id"]
+    assert not (tmp_path / "samples" / first["sample_id"]).exists()
+    with sqlite3.connect(tmp_path / "feedback.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM labels").fetchone()[0] == 0
+
+
+def test_expired_review_preserves_active_gallery_provenance(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from yaic.face_learning import _active_label_conflicts, _read_samples, snapshot_sha256
+    from yaic.identity_review import IdentityReview
+    from zoneinfo import ZoneInfo
+
+    now = 100.0
+    monkeypatch.setattr("yaic.identity_review.time.time", lambda: now)
+    faces = tmp_path / "faces"
+    (faces / "Мария").mkdir(parents=True)
+    config = replace(build_config(), faces_dir=str(faces), identity_review_dir=str(tmp_path / "reviews"),
+                     identity_review_min_free_bytes=0, identity_review_ttl_seconds=10)
+    store = IdentityReview(config)
+    key = "a" * 64
+    image = bytes.fromhex("ffd8ffe0ffd9")
+    assert store.archive(key, "door", image, {})
+    ack = store.apply("door", json.dumps({
+        "feedback_id": "label", "sample_id": key, "revision": 1, "label": {"kind": "known", "name": "Мария"},
+        "ack_to": "mqtt2t/feedback/ack",
+    }).encode())
+    assert ack["status"] == "applied"
+    learned = faces / "Мария" / f"learned-{key}.jpg"
+    learned.write_bytes(image)
+
+    now += 11
+    store.prune()
+    assert not (store.samples / key).exists()
+    assert _active_label_conflicts(store.database, faces) == 0
+    samples, counts, _ = _read_samples(store.database, store.samples, object(), 10, 1024, ZoneInfo("UTC"))
+    assert samples == [] and counts["labels"] == 0
+    digest = snapshot_sha256(store.database, store.samples, faces, faces)
+    now += 48 * 3600
+    store.prune()
+    assert _active_label_conflicts(store.database, faces) == 0
+    assert snapshot_sha256(store.database, store.samples, faces, faces) == digest
+    learned.write_bytes(b"tampered")
+    assert _active_label_conflicts(store.database, faces) == 1
+    learned.unlink()
+    now += 48 * 3600
+    store.prune()
+    learned.write_bytes(image)
+    assert _active_label_conflicts(store.database, faces) == 1
+
+
+def test_identity_review_source_filters_prevent_unowned_acks(monkeypatch, make_client, tmp_path):
+    from dataclasses import replace
+
+    fake = FakeMqttClient()
+    monkeypatch.setattr("paho.mqtt.client.Client", lambda: fake)
+    config = replace(build_config(), identity_review_dir=str(tmp_path), identity_review_sources=("door", "gate"))
+    processor = SimpleNamespace(process_message=lambda _, source: ProcessingResult(
+        {"source": source, "person": {}}, bytes.fromhex("ffd8ffe0ffd9"), (),
+    ))
+    client = make_client(config, processor)
+    client._on_connect(fake, None, {}, 0)
+    assert ("yaic/+/identity/review", 1) not in fake.subscriptions
+    assert ("yaic/door/identity/review", 1) in fake.subscriptions
+    assert ("yaic/gate/identity/review", 1) in fake.subscriptions
+    command = {"feedback_id": "label", "sample_id": "a" * 64, "revision": 1,
+               "ack_to": "mqtt2t/feedback/ack", "label": {"kind": "unknown"}}
+    client._on_message(fake, None, SimpleNamespace(
+        topic="yaic/other/identity/review", retain=False, payload=json.dumps(command).encode(),
+    ))
+    assert not [p for p in fake.published if p["topic"].endswith("/ack")]
+    for source in ("other", "door"):
+        client._on_message(fake, None, FakeMessage(f"yaic/input/{source}/image", b"frame"))
+    client._jobs.join()
+    results = [json.loads(p["payload"]) for p in fake.published if p["topic"] == "yaic/output"]
+    assert [(result["source"], "feedback" in result) for result in results] == [
+        ("other", False), ("door", True),
+    ]
+
+
+def test_mqtt5_identity_review_supports_native_properties_and_rejects_conflicts(monkeypatch, make_client, tmp_path):
+    from dataclasses import replace
+    import paho.mqtt.client as mqtt
+    from paho.mqtt.packettypes import PacketTypes
+
+    class V5(FakeMqttClient):
+        def publish(self, *args, properties=None, **kwargs):
+            result = super().publish(*args, **kwargs)
+            self.published[-1]["properties"] = properties
+            return result
+
+    fake = V5()
+    def factory(*, protocol):
+        assert protocol == mqtt.MQTTv5
+        return fake
+
+    monkeypatch.setattr("paho.mqtt.client.Client", factory)
+    config = replace(build_config(), mqtt_protocol="5", identity_review_dir=str(tmp_path),
+                     identity_review_min_free_bytes=0)
+    result = ProcessingResult({"source": "door", "person": {}}, bytes.fromhex("ffd8ffe0ffd9"), ())
+    client = make_client(config, SimpleNamespace(process_message=lambda *args: result))
+    client._on_connect(fake, None, {}, 0, None)
+    client._on_message(fake, None, FakeMessage("yaic/input/door/image", b"frame"))
+    client._jobs.join()
+    frame = next(p for p in fake.published if p["topic"] == "yaic/output")
+    key = json.loads(frame["payload"])["sample_id"]
+    assert frame["properties"].ResponseTopic == "yaic/door/identity/review"
+    assert frame["properties"].CorrelationData == key.encode()
+
+    properties = mqtt.Properties(PacketTypes.PUBLISH)
+    properties.ResponseTopic = "mqtt2t/feedback/ack"
+    properties.CorrelationData = b"feedback"
+    payload = {"sample_id": key, "revision": 1, "label": {"kind": "unknown"}}
+    def send(command):
+        client._on_message(fake, None, SimpleNamespace(
+            topic="yaic/door/identity/review", retain=False, properties=properties,
+            payload=json.dumps(command).encode(),
+        ))
+    send({**payload, "ack_to": "different/ack"})
+    send({**payload, "feedback_id": "different-id"})
+    assert not [p for p in fake.published if p["topic"].endswith("/ack")]
+    send(payload)
+    ack = fake.published[-1]
+    assert ack["topic"] == "mqtt2t/feedback/ack"
+    assert ack["properties"].CorrelationData == b"feedback"
+    assert json.loads(ack["payload"]) == {
+        "feedback_id": "feedback", "sample_id": key, "revision": 1, "status": "applied",
+    }

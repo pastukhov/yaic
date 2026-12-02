@@ -34,6 +34,16 @@ class Config:
     # HTTP API
     api_host: str = "0.0.0.0"
     api_port: int = 8080
+    # Optional MQTT identity review archive
+    mqtt_protocol: str = "3.1.1"
+    identity_review_dir: str = ""
+    identity_review_sources: tuple[str, ...] = ()
+    identity_review_ack_topic: str = "mqtt2t/feedback/ack"
+    identity_review_max_bytes: int = 128 * 1024 * 1024
+    identity_review_max_frame_bytes: int = 16 * 1024 * 1024
+    identity_review_max_samples: int = 1000
+    identity_review_min_free_bytes: int = 512 * 1024 * 1024
+    identity_review_ttl_seconds: int = 30 * 24 * 60 * 60
 
 
 def load_config(*, require_mqtt: bool = True) -> Config:
@@ -111,4 +121,14 @@ def load_config(*, require_mqtt: bool = True) -> Config:
         face_index_on_startup=face_index_on_startup,
         api_host=api_host,
         api_port=api_port,
+        mqtt_protocol=os.getenv("MQTT_PROTOCOL", "3.1.1"),
+        identity_review_sources=tuple(filter(None, (source.strip() for source in
+            os.getenv("YAIC_IDENTITY_REVIEW_SOURCES", "").split(",")))),
+        identity_review_dir=os.getenv("YAIC_IDENTITY_REVIEW_DIR", ""),
+        identity_review_ack_topic=os.getenv("YAIC_IDENTITY_REVIEW_ACK_TOPIC", "mqtt2t/feedback/ack"),
+        identity_review_max_bytes=int(os.getenv("YAIC_IDENTITY_REVIEW_MAX_BYTES", "134217728")),
+        identity_review_max_frame_bytes=int(os.getenv("YAIC_IDENTITY_REVIEW_MAX_FRAME_BYTES", "16777216")),
+        identity_review_max_samples=int(os.getenv("YAIC_IDENTITY_REVIEW_MAX_SAMPLES", "1000")),
+        identity_review_min_free_bytes=int(os.getenv("YAIC_IDENTITY_REVIEW_MIN_FREE_BYTES", "536870912")),
+        identity_review_ttl_seconds=int(os.getenv("YAIC_IDENTITY_REVIEW_TTL_SECONDS", "2592000")),
     )

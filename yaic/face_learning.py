@@ -169,6 +169,17 @@ def _gallery(root: Path, embedder: Embedder, max_images: int, max_bytes: int) ->
     return references, paths, size, digest.hexdigest(), skipped, learned
 
 
+def _retired_provenance(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    present = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_review_labels'",
+    ).fetchone()
+    if not present:
+        return []
+    return conn.execute(
+        "SELECT event_key, true_identity, image_sha256 FROM retired_review_labels ORDER BY event_key",
+    ).fetchall()
+
+
 def snapshot_sha256(db: Path, sample_root: Path, active_faces_dir: Path,
                     canonical_faces_dir: Path) -> str:
     """Cheap pre-promotion recheck of labels, sample files, and both galleries."""
@@ -178,9 +189,12 @@ def snapshot_sha256(db: Path, sample_root: Path, active_faces_dir: Path,
         rows = conn.execute("SELECT event_key,truth_kind,true_identity,predicted_identity,reviewer_id,reviewed_at,sample_saved FROM labels ORDER BY event_key").fetchall()
         has_registry = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='identities'").fetchone()
         identities = conn.execute("SELECT name,name_key FROM identities ORDER BY name").fetchall() if has_registry else []
+        retired = _retired_provenance(conn)
     finally:
         conn.close()
     digest.update(json.dumps(identities, ensure_ascii=False, separators=(",", ":")).encode())
+    if retired:
+        digest.update(json.dumps(retired, ensure_ascii=False, separators=(",", ":")).encode())
     for row in rows:
         digest.update(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode())
         key = row[0]
@@ -218,13 +232,20 @@ def _active_label_conflicts(db: Path, faces_dir: Path) -> int:
     with sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True) as conn:
         labels = {key: (kind, identity, saved) for key, kind, identity, saved in
                   conn.execute("SELECT event_key,truth_kind,true_identity,sample_saved FROM labels")}
+        retired = {key: (identity, digest) for key, identity, digest in _retired_provenance(conn)}
     conflicts = 0
     for path in faces_dir.glob("*/learned-*"):
         if path.suffix.lower() not in _EXTS:
             continue
         key = path.stem.removeprefix("learned-")
-        if (not _KEY.fullmatch(key) or path.is_symlink() or
-                labels.get(key) != ("known", path.parent.name, 1)):
+        if not _KEY.fullmatch(key) or path.is_symlink() or not path.is_file():
+            conflicts += 1
+        elif key in labels:
+            conflicts += labels[key] != ("known", path.parent.name, 1)
+        elif key in retired:
+            identity, digest = retired[key]
+            conflicts += identity != path.parent.name or hashlib.sha256(path.read_bytes()).hexdigest() != digest
+        else:
             conflicts += 1
     return conflicts
 
